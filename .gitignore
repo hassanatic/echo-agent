@@ -1,0 +1,22 @@
+# Environment
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# Data (user-specific, never commit)
+data/*.db
+data/chroma/
+data/*.json
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
