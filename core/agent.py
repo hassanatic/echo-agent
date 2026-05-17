@@ -10,6 +10,7 @@ The agent uses a ReAct-style loop:
 
 import os
 import json
+import re
 from core.memory import ShortTermMemory, save_message, init_db, save_fact, get_all_facts
 from core.personality import build_system_prompt, get_next_onboarding_question
 from core.extractor import extract_facts
@@ -21,10 +22,7 @@ TOOLS = [
     {
         "name": "add_task",
         "description": "Add a task or to-do item for the user",
-        "parameters": {
-            "title": "The task description",
-            "due": "Optional due date or time (e.g. 'today', 'tomorrow 3pm')"
-        }
+        "parameters": {"title": "The task description", "due": "Optional due date"}
     },
     {
         "name": "list_tasks",
@@ -34,32 +32,67 @@ TOOLS = [
     {
         "name": "complete_task",
         "description": "Mark a task as done by its ID number",
-        "parameters": {
-            "task_id": "The numeric ID of the task to mark complete"
-        }
+        "parameters": {"task_id": "The numeric ID of the task"}
     },
     {
         "name": "web_search",
         "description": "Search the web for current information",
-        "parameters": {
-            "query": "The search query"
-        }
+        "parameters": {"query": "The search query"}
     },
     {
         "name": "set_reminder",
-        "description": "Set a reminder for the user at a specific time",
-        "parameters": {
-            "message": "What to remind the user about",
-            "when": "When to send it (e.g. '5 minutes', '2pm', 'tomorrow 9am')"
-        }
+        "description": "Set a reminder at a specific time",
+        "parameters": {"message": "What to remind about", "when": "When (e.g. '5 minutes', '2pm')"}
     },
     {
         "name": "save_fact",
-        "description": "Save something important you learned about the user to long-term memory",
-        "parameters": {
-            "key": "Short identifier e.g. 'birthday', 'partner_name', 'work_hours'",
-            "value": "The value to remember"
-        }
+        "description": "Save something important learned about the user to long-term memory",
+        "parameters": {"key": "Short identifier e.g. 'job'", "value": "The value"}
+    },
+    {
+        "name": "get_calendar",
+        "description": "Get today's calendar events from Apple Calendar",
+        "parameters": {}
+    },
+    {
+        "name": "get_week_calendar",
+        "description": "Get this week's calendar events",
+        "parameters": {}
+    },
+    {
+        "name": "get_emails",
+        "description": "Get unread emails from all configured inboxes (Gmail, Outlook, iCloud)",
+        "parameters": {}
+    },
+    {
+        "name": "search_emails",
+        "description": "Search emails by keyword across all accounts",
+        "parameters": {"query": "search term", "days_back": "how many days back to search (default 30)"}
+    },
+    {
+        "name": "get_bills",
+        "description": "Show unpaid bills detected from emails",
+        "parameters": {}
+    },
+    {
+        "name": "scan_bills",
+        "description": "Scan all inboxes for new bills and save them",
+        "parameters": {}
+    },
+    {
+        "name": "mark_bill_paid",
+        "description": "Mark a bill as paid",
+        "parameters": {"name": "partial name of the bill to mark paid"}
+    },
+    {
+        "name": "get_notifications",
+        "description": "Show unread phone notifications (WhatsApp, Instagram, missed calls etc)",
+        "parameters": {}
+    },
+    {
+        "name": "morning_brief",
+        "description": "Generate a full morning summary: calendar, notifications, bills, tasks",
+        "parameters": {}
     },
 ]
 
@@ -102,7 +135,34 @@ def _run_tool(name: str, params: dict) -> str:
             return "Couldn't understand that time. Try '5 minutes', '2pm', 'tomorrow 9am'."
         elif name == "save_fact":
             save_fact(params.get("key", ""), params.get("value", ""))
-            return f"Got it — I'll remember that."
+            return "Got it — I'll remember that."
+        elif name == "get_calendar":
+            from tools.calendar import get_todays_events
+            return get_todays_events()
+        elif name == "get_week_calendar":
+            from tools.calendar import get_week_events
+            return get_week_events()
+        elif name == "get_emails":
+            from tools.email_manager import get_unread_emails
+            return get_unread_emails()
+        elif name == "search_emails":
+            from tools.email_manager import search_emails
+            return search_emails(params.get("query", ""), int(params.get("days_back", 30)))
+        elif name == "get_bills":
+            from tools.email_manager import get_unpaid_bills
+            return get_unpaid_bills()
+        elif name == "scan_bills":
+            from tools.email_manager import scan_emails_for_bills
+            return scan_emails_for_bills()
+        elif name == "mark_bill_paid":
+            from tools.email_manager import mark_bill_paid
+            return mark_bill_paid(params.get("name", ""))
+        elif name == "get_notifications":
+            from tools.notifications import get_notification_summary
+            return get_notification_summary()
+        elif name == "morning_brief":
+            from tools.morning_brief import get_morning_brief
+            return get_morning_brief()
         else:
             return f"Unknown tool: {name}"
     except Exception as e:
@@ -134,11 +194,25 @@ def _parse_tool_call(text: str):
 def _get_llm():
     """
     Returns a callable: llm(messages) -> str
-    Priority: Groq → Gemini → Ollama (local)
+    Priority: DeepSeek → Groq → Gemini → Ollama (local)
     """
-    groq_key = os.getenv("GROQ_API_KEY", "").strip()
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    ollama_model = os.getenv("OLLAMA_MODEL", "llama3.2")
+    deepseek_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    groq_key     = os.getenv("GROQ_API_KEY",     "").strip()
+    gemini_key   = os.getenv("GEMINI_API_KEY",   "").strip()
+    ollama_model = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
+
+    if deepseek_key:
+        from openai import OpenAI
+        client = OpenAI(api_key=deepseek_key, base_url="https://api.deepseek.com")
+        def call_deepseek(messages):
+            resp = client.chat.completions.create(
+                model="deepseek-chat",
+                messages=messages,
+                max_tokens=1024,
+            )
+            return resp.choices[0].message.content
+        print("LLM: DeepSeek V3")
+        return call_deepseek
 
     if groq_key:
         from groq import Groq
@@ -150,37 +224,92 @@ def _get_llm():
                 max_tokens=1024,
             )
             return resp.choices[0].message.content
+        print("LLM: Groq Llama 3.3 70B")
         return call_groq
 
     if gemini_key:
-        import google.generativeai as genai
-        genai.configure(api_key=gemini_key)
-        model = genai.GenerativeModel("gemini-2.0-flash")
+        from google import genai as google_genai
+        client = google_genai.Client(api_key=gemini_key)
+        GEMINI_MODELS = ["gemini-2.0-flash-lite", "gemini-2.0-flash", "gemini-2.5-flash"]
         def call_gemini(messages):
+            system_msg = next((m["content"] for m in messages if m["role"] == "system"), "")
             history = []
-            for m in messages[1:]:
+            for m in messages:
+                if m["role"] == "system":
+                    continue
                 role = "user" if m["role"] == "user" else "model"
-                history.append({"role": role, "parts": [m["content"]]})
-            chat = model.start_chat(history=history[:-1])
-            resp = chat.send_message(history[-1]["parts"][0])
-            return resp.text
+                history.append({"role": role, "parts": [{"text": m["content"]}]})
+            if system_msg and history and history[0]["role"] == "user":
+                history[0]["parts"][0]["text"] = f"{system_msg}\n\n{history[0]['parts'][0]['text']}"
+            last  = history[-1]["parts"][0]["text"]
+            prior = history[:-1]
+            for model_name in GEMINI_MODELS:
+                try:
+                    chat = client.chats.create(model=model_name, history=prior)
+                    return chat.send_message(last).text
+                except Exception as e:
+                    if any(x in str(e).lower() for x in ["quota", "rate", "unavailable", "503", "429"]):
+                        continue
+                    raise
+            # Gemini all failed — fall back to Ollama
+            import ollama as _ollama
+            return _ollama.chat(model=ollama_model, messages=messages)["message"]["content"]
+        print("LLM: Gemini (with Ollama fallback)")
         return call_gemini
 
     # Default: Ollama local
     try:
         import ollama
         def call_ollama(messages):
-            resp = ollama.chat(model=ollama_model, messages=messages)
-            return resp["message"]["content"]
+            return ollama.chat(model=ollama_model, messages=messages)["message"]["content"]
+        print(f"LLM: Ollama {ollama_model}")
         return call_ollama
     except Exception:
         raise RuntimeError(
-            "No LLM configured. Set GROQ_API_KEY or GEMINI_API_KEY in .env, "
-            "or install Ollama and run: ollama pull llama3.2"
+            "No LLM configured. Add DEEPSEEK_API_KEY, GROQ_API_KEY, or GEMINI_API_KEY to .env\n"
+            "Or install Ollama: https://ollama.com"
         )
 
 
-# ── Agent class ───────────────────────────────────────────────────────────────
+# ── Direct intent interceptors (bypass LLM for time-sensitive actions) ────────
+
+_REMINDER_RE = re.compile(
+    r"(?:remind\s+(?:me\s+)?|set\s+a?\s*reminder\s+(?:for\s+)?)(?:in\s+)?(.+?)(?:\s+to\s+(.+))?$",
+    re.IGNORECASE
+)
+
+def _try_direct_reminder(user_message: str):
+    """
+    Directly parse and set a reminder without relying on the LLM.
+    Returns a response string if handled, None otherwise.
+    """
+    msg = user_message.strip().lower()
+    if not any(w in msg for w in ["remind", "reminder", "alert me", "notify me"]):
+        return None
+
+    from tools.reminders import parse_when, add_reminder
+
+    # Extract time expression and optional task
+    m = _REMINDER_RE.search(user_message)
+    if not m:
+        return None
+
+    time_str = m.group(1).strip() if m.group(1) else ""
+    task_str = m.group(2).strip() if m.group(2) else "reminder"
+
+    # Clean up common filler words from time_str
+    for filler in ["in", "after", "about", "at", "for"]:
+        time_str = re.sub(rf"^\s*{filler}\s+", "", time_str, flags=re.IGNORECASE)
+
+    when = parse_when(time_str)
+    if not when:
+        return None
+
+    result = add_reminder(task_str, when)
+    return f"Done — {result}"
+
+
+# ── Agent class ────────────────────────────────────────────────────────────────
 
 class EchoAgent:
     def __init__(self):
@@ -204,6 +333,15 @@ class EchoAgent:
             key, question = next_q
             self._onboarding_key = key
             return question
+
+        # ── Direct interceptors (bypass LLM for these) ───────────
+        direct = _try_direct_reminder(user_message)
+        if direct:
+            self.stm.add("user", user_message)
+            self.stm.add("assistant", direct)
+            save_message("user", user_message)
+            save_message("assistant", direct)
+            return direct
 
         # ── Build messages ────────────────────────────────────────
         system = build_system_prompt() + "\n\n" + _tools_prompt()
